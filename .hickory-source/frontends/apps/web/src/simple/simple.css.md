@@ -356,7 +356,7 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .cm-st-keyword, .cm-st-modifier { color: var(--editor-keyword); }
 .cm-st-type, .cm-st-class, .cm-st-interface, .cm-st-enum, .cm-st-typeParameter { color: var(--editor-type); }
 .cm-st-function, .cm-st-method { color: var(--editor-function); }
-.cm-st-variable, .cm-st-property, .cm-st-parameter { color: var(--editor-property); }
+.cm-st-variable, .cm-st-property, .cm-st-field, .cm-st-parameter { color: var(--editor-property); }
 .cm-st-string { color: var(--editor-string); }
 .cm-st-number, .cm-st-enumMember { color: var(--editor-number); }
 .cm-st-comment { color: var(--editor-comment); }
@@ -449,8 +449,8 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .simple-rust-semantic[data-type="comment"] { color: var(--editor-comment); }
 .simple-rust-semantic:is([data-type="function"], [data-type="method"], [data-type="macro"]) { color: var(--editor-function); }
 .simple-rust-semantic:is([data-type="class"], [data-type="struct"], [data-type="type"], [data-type="interface"], [data-type="enum"], [data-type="typeParameter"]) { color: var(--editor-type); }
-.simple-rust-semantic:is([data-type="property"], [data-type="parameter"]) { color: var(--editor-property); }
-.simple-rust-semantic:is([data-type="namespace"], [data-type="decorator"], [data-standard-library]) { color: var(--editor-type); }
+.simple-rust-semantic:is([data-type="property"], [data-type="field"], [data-type="parameter"]) { color: var(--editor-property); }
+.simple-rust-semantic:is([data-type="namespace"], [data-type="decorator"], [data-standard-library]:not([data-type="method"], [data-type="function"], [data-type="property"], [data-type="field"])) { color: var(--editor-type); }
 .simple-rust-inlay { overflow: hidden; text-overflow: ellipsis; color: var(--editor-gutter); font: 12px/18px var(--editor-font); }
 [data-editor-inlay-hints="off"] :is(.simple-rust-inlay, .cm-lsp-inlay) { display: none; }
 .simple-rust-diagnostic { border-block-end: 2px dotted light-dark(#af2336, #ff8794); }
@@ -472,7 +472,11 @@ nav summary { list-style: none; cursor: pointer; padding: 3px; }
 .simple-rust-completion [role="listbox"] { max-height: 150px; overflow: auto; position: relative; }
 .simple-rust-completion [role="option"] { display: flex; gap: 8px; padding: 3px 6px; cursor: default; }
 .simple-rust-completion [aria-selected="true"] { background: Highlight; color: HighlightText; }
-.simple-rust-completion small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.simple-rust-completion small { overflow-wrap: anywhere; }
+.simple-rust-completion :is(.hick-completion-method,.hick-completion-function,.hick-completion-constructor) { color: var(--editor-function); }
+.simple-rust-completion :is(.hick-completion-property,.hick-completion-field,.hick-completion-variable) { color: var(--editor-property); }
+.simple-rust-completion :is(.hick-completion-class,.hick-completion-interface,.hick-completion-enum,.hick-completion-type) { color: var(--editor-type); }
+.simple-rust-completion [aria-selected="true"] span { color: HighlightText; }
 .simple-rust-completion-info { max-height: 70px; overflow: auto; white-space: pre-wrap; padding: 4px 6px; border-top: 1px solid GrayText; }
 .simple-rust-signature { position: absolute; z-index: 13; inset-inline-end: 16px; inset-block-end: 8px; }
 .simple-rust-equation-rail {

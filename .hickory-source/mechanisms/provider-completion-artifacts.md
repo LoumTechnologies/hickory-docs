@@ -255,7 +255,7 @@ fn completion_query_context(
 
 ## Expand declared list defaults before retaining items
 
-Completion-list defaults are semantic inputs to each item. Copy only missing fields, preserve per-item overrides, and materialize an explicit range/text edit from editRange and textEditText when needed. The held provider item is this standards-expanded value, with opaque default data intact.
+Completion-list defaults are semantic inputs to each item. Copy only missing fields, preserve per-item overrides, and materialize an explicit range/text edit from editRange and textEditText when needed. The held provider item is this standards-expanded value, with opaque default data intact. Rank exact authored identifiers ahead of prefix and fuzzy matches, retaining provider ordering within each tier. Equal-name overloads remain separate offers; ranking never alters their provider edits or identity. C# is a special presentation case: csharp-ls initially returns bare names, even for methods. Ask for the display metadata of up to 64 matching callables, with a bounded reply wait. Project only label details, detail and documentation; acceptance still resolves the original held artifact and validates its edits. Some C# offers represent a group of overloads (the provider reports a representative signature and a count). Display that count honestly; do not synthesize additional provider identities or parameter names.
 
 <ui:copy id="completion-provider-defaults">
 fn completion_items(value: &mut Value) -> Result<&mut Vec<Value>> {
@@ -338,7 +338,18 @@ fn completion_sort_text(item: &Value) -> Option<&str> {
     item.get("sortText").and_then(Value::as_str).filter(|text| !text.is_empty())
 }
 
-fn rank_completion_items(items: &mut [Value]) {
+fn rank_completion_items(items: &mut [Value], prefix: &str) {
+    // The provider orders equally matching candidates; literal names outrank
+    // subsequence matches even if the provider gives those a better sortText.
+    fn relevance(item: &Value, prefix: &str) -> u8 {
+        let label = item.get("label").and_then(Value::as_str).unwrap_or_default();
+        let name = item.get("filterText").and_then(Value::as_str).unwrap_or(label);
+        if prefix.is_empty() { 0 }
+        else if label == prefix || name == prefix { 0 }
+        else if name.to_lowercase() == prefix.to_lowercase() { 1 }
+        else if name.to_lowercase().starts_with(&prefix.to_lowercase()) { 2 }
+        else { 3 }
+    }
     if items.iter().any(|item| completion_sort_text(item).is_some()) {
         fn key(item: &Value) -> &str {
             completion_sort_text(item)
@@ -346,6 +357,34 @@ fn rank_completion_items(items: &mut [Value]) {
                 .unwrap_or_default()
         }
         items.sort_by(|left, right| key(left).cmp(key(right)));
+    }
+    items.sort_by_key(|item| relevance(item, prefix));
+}
+
+fn completion_prefix_matches(item: &Value, prefix: &str) -> bool {
+    let name = item["filterText"].as_str().or_else(|| item["label"].as_str()).unwrap_or_default();
+    let folded = prefix.to_lowercase();
+    let mut wanted = folded.chars().peekable();
+    for c in name.to_lowercase().chars() {
+        if wanted.peek() == Some(&c) { wanted.next(); }
+    }
+    wanted.peek().is_none()
+}
+
+fn preserve_completion_presentation(original: &Value, mapped: &mut Value, resolved: &Value) {
+    if resolved["label"] != original["label"] || resolved["kind"] != original["kind"] { return; }
+    for key in ["detail", "labelDetails", "documentation"] {
+        if let Some(value) = resolved.get(key) {
+            mapped[key] = value.clone();
+        }
+    }
+    // Some Roslyn offers describe a group rather than a single overload.
+    // Say so beside the representative signature instead of inventing offers.
+    if let Some(doc) = resolved.pointer("/documentation/value").and_then(Value::as_str) {
+        if let Some(line) = doc.lines().next().filter(|line| line.trim_start().starts_with("(+") && line.contains("overload")) {
+            let detail = mapped["detail"].as_str().unwrap_or_default();
+            mapped["detail"] = json!(format!("{detail} {}", line.trim()));
+        }
     }
 }
 
@@ -737,14 +776,45 @@ impl HickBackend {
         // Ordinary items and opaque deferred items need no snippet compilation.
         // Only legacy inline snippets are admitted before their edits reach an older host.
         if !programs.contains(&3){let mut admission_budget=crate::snippet::SnippetExpansionBudget::default();let mut syntax_bytes=0usize;let mut allowed=Vec::with_capacity(items.len());for item in items.iter(){let keep=if let Some(syntax)=completion_snippet_syntax(item)?{syntax_bytes=syntax_bytes.checked_add(syntax.len()).filter(|n|*n<=1_048_576).ok_or_else(||completion_error("Completion snippet admission budget exceeded. Type a longer prefix."))?;{let result=crate::snippet::requested_variables_with_programs_and_budget(syntax,&programs,&mut admission_budget);if admission_budget.exhausted(){return Err(completion_error("Completion snippet admission budget exceeded. Type a longer prefix."))};result.is_ok()}}else{true};if keep{allowed.push(item.clone())}};*items=allowed;}
-        rank_completion_items(items);
-        let offered = std::mem::take(items).into_iter().filter_map(|item| {
+        let prefix = {
+            let documents = self.documents.read().await;
+            let entry = documents.get(&origin).filter(|entry| source_capture.matches(entry))
+                .ok_or_else(|| completion_error("Completion source changed. Request again."))?;
+            crate::structural::position_to_byte(&entry.source_text, source.position.line, source.position.character)
+                .map(|offset| {
+                    let before = &entry.source_text[..offset];
+                    let start = before.char_indices().rev().find(|(_, c)| !c.is_alphanumeric() && *c != '_' && *c != '$')
+                        .map_or(0, |(index, c)| index + c.len_utf8());
+                    before[start..].to_owned()
+                }).unwrap_or_default()
+        };
+        rank_completion_items(items, &prefix);
+        let mut offered = std::mem::take(items).into_iter().filter_map(|item| {
             match map_completion_item(&item, primary, map, &origin, position) {
                 Ok(mapped) => Some(Ok((item, mapped))),
                 Err(_) if map.is_inspection() => None,
                 Err(error) => Some(Err(error)),
             }
         }).collect::<Result<Vec<_>>>()?;
+        // csharp-ls supplies only bare names initially. Resolve a bounded set
+        // of matching callable offers for presentation, never for acceptance.
+        if language == "csharp" && resolve {
+            let candidates = offered.iter_mut().filter(|(original, _)| {
+                matches!(original["kind"].as_u64(), Some(2 | 3 | 4))
+                    && original["detail"].as_str().is_none_or(|detail| !detail.contains('('))
+                    && completion_prefix_matches(original, &prefix)
+            }).take(64);
+            futures_util::future::join_all(candidates.map(|(original, mapped)| {
+                let handle = handle.clone();
+                async move {
+                    if let Ok(resolved) = handle.request_with_reply_timeout(
+                        "completionItem/resolve", original.clone(), Duration::from_millis(600),
+                    ).await {
+                        preserve_completion_presentation(original, mapped, &resolved);
+                    }
+                }
+            })).await;
+        }
         self.require_provider_revision(&revision).await?;
         self.require_completion_source(&origin, &source_capture)
             .await?;
@@ -983,7 +1053,7 @@ mod tests {
             json!({"label":"0default","detail":"fallback label"}),
         ];
         let mut ranked = candidates.clone();
-        rank_completion_items(&mut ranked);
+        rank_completion_items(&mut ranked, "");
         assert_eq!(
             ranked,
             vec![candidates[3].clone(), candidates[1].clone(), candidates[2].clone(), candidates[0].clone()]
@@ -991,8 +1061,35 @@ mod tests {
 
         let mut without_rank = vec![json!({"label":"z"}), json!({"label":"a","sortText":""})];
         let original = without_rank.clone();
-        rank_completion_items(&mut without_rank);
+        rank_completion_items(&mut without_rank, "");
         assert_eq!(without_rank, original);
+
+        let mut methods = vec![
+            json!({"label":"AddKeyedSingleton","sortText":"0"}),
+            json!({"label":"AddSingleton","sortText":"2","detail":"(Type serviceType)"}),
+            json!({"label":"AddSingleton","sortText":"1","detail":"(TService instance)"}),
+            json!({"label":"AddSingletonExtra","sortText":"0"}),
+        ];
+        rank_completion_items(&mut methods, "AddSingleton");
+        assert_eq!(methods[0]["detail"], "(TService instance)");
+        assert_eq!(methods[1]["detail"], "(Type serviceType)");
+        assert_eq!(methods[2]["label"], "AddSingletonExtra");
+        assert_eq!(methods[3]["label"], "AddKeyedSingleton");
+    }
+
+    #[test]
+    fn csharp_presentation_resolves_signatures_without_admitting_provider_edits() {
+        let original = json!({"label":"AddSingleton","kind":2,"insertText":"AddSingleton","data":"held"});
+        let mut mapped = original.clone();
+        let resolved = json!({"label":"AddSingleton","kind":2,"detail":"AddSingleton(Type serviceType)",
+            "documentation":{"value":" (+ 4 generic overloads)\nAdds a service."},
+            "insertText":"different", "data":"different"});
+        preserve_completion_presentation(&original, &mut mapped, &resolved);
+        assert_eq!(mapped["detail"], "AddSingleton(Type serviceType) (+ 4 generic overloads)");
+        assert_eq!(mapped["insertText"], original["insertText"]);
+        assert_eq!(mapped["data"], original["data"]);
+        assert!(completion_prefix_matches(&original, "AddSingleton"));
+        assert!(!completion_prefix_matches(&original, "AddKeyed"));
     }
 
     #[test]

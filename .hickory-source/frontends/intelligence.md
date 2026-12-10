@@ -178,7 +178,7 @@ const semanticColor = new Map([
   ["keyword", 0], ["modifier", 0], ["string", 1], ["regexp", 1], ["number", 2], ["enumMember", 2],
   ["comment", 3], ["function", 4], ["method", 4], ["macro", 4], ["class", 5], ["struct", 5],
   ["type", 5], ["interface", 5], ["enum", 5], ["typeParameter", 5], ["namespace", 5], ["decorator", 5],
-  ["property", 6], ["parameter", 6],
+  ["property", 6], ["field", 6], ["parameter", 6],
 ]);
 
 export function sourceSemanticColors(source: string, data: number[], legend: SemanticLegend): [number, number, number][] {
@@ -188,7 +188,7 @@ export function sourceSemanticColors(source: string, data: number[], legend: Sem
   const rows: [number, number, number][] = [];
   let through = 0;
   for (const token of decodeSemanticTokens(data, legend)) {
-    const color = token.modifiers.includes("defaultLibrary") ? 5 : semanticColor.get(token.type);
+    const color = semanticColor.get(token.type) ?? (token.modifiers.includes("defaultLibrary") ? 5 : undefined);
     if (color === undefined) continue;
     const range = tokenRange(token);
     const from = offset(range.start), to = offset(range.end);

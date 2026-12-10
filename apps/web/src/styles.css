@@ -2839,7 +2839,7 @@ button.fleet-grant {
 .cm-st-function,
 .cm-st-method,
 .cm-st-macro { color: var(--tok-function); }
-.cm-st-property { color: var(--tok-property); }
+.cm-st-property, .cm-st-field { color: var(--tok-property); }
 .cm-st-parameter { color: var(--tok-parameter); }
 .cm-st-namespace,
 .cm-st-decorator,
@@ -2869,7 +2869,7 @@ button.fleet-grant {
 .cm-stm-readonly { font-style: italic; }
 /* From the language's own standard library rather than this project: `sum`
    and `print` should not look like code somebody here wrote. */
-.cm-stm-defaultLibrary { color: var(--tok-meta); }
+.cm-stm-defaultLibrary:not(.cm-st-method, .cm-st-function, .cm-st-property, .cm-st-field) { color: var(--tok-meta); }
 
 /* The call signature, while an argument list is being typed. Pinned to the
    editor's bottom edge: a tooltip that follows the caret covers the very
@@ -8287,11 +8287,17 @@ button.status-bar__item:hover { background: var(--bg-sunken); color: var(--fg); 
   padding: 0.1rem 0.4rem;
 }
 .cm-tooltip-autocomplete .cm-completionLabel { flex: 0 1 auto; }
+.cm-tooltip-autocomplete :is(.hick-completion-method,.hick-completion-function,.hick-completion-constructor) .cm-completionLabel { color: var(--editor-function,var(--tok-function)); }
+.cm-tooltip-autocomplete :is(.hick-completion-property,.hick-completion-field,.hick-completion-variable) .cm-completionLabel { color: var(--editor-property,var(--tok-property)); }
+.cm-tooltip-autocomplete :is(.hick-completion-class,.hick-completion-interface,.hick-completion-type,.hick-completion-enum) .cm-completionLabel { color: var(--editor-type,var(--tok-type)); }
+.cm-tooltip-autocomplete .cm-completionIcon-field::after { content: "▪"; }
+.cm-tooltip-autocomplete .cm-completionIcon-constructor::after { content: "+"; }
+.cm-tooltip-autocomplete .cm-completionIcon-module::after { content: "▦"; }
+.cm-tooltip-autocomplete li[aria-selected="true"] .cm-completionLabel { color: inherit; }
+.cm-tooltip-autocomplete ul { overflow-x: auto; }
 .cm-tooltip-autocomplete .cm-completionDetail {
-  flex: 1;
+  flex: 1 0 auto;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
   font-style: normal;
   font-size: 0.9em;

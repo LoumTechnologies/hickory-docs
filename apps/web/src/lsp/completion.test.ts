@@ -40,6 +40,17 @@ describe("telling the two sources apart", () => {
     expect((lsp.boost ?? 0) > (project.boost ?? 0)).toBe(true);
   });
 
+  it("keeps callable parameter names visible without inserting the signature", () => {
+    const method = lspCompletion({ label: "AddSingleton", kind: 2, labelDetails: { detail: "(Type serviceType)" } });
+    const overload = lspCompletion({ label: "AddSingleton", kind: 2, labelDetails: { detail: "(TService instance)" } });
+    expect(method.displayLabel).toBe("AddSingleton(Type serviceType)");
+    expect(method.apply).toBe("AddSingleton");
+    expect(method.detail).not.toBe(overload.detail);
+    expect(method.type).toBe("method");
+    expect(lspCompletion({label:"Count",kind:5}).type).toBe("property");
+    expect(lspCompletion({label:"Unknown",kind:2}).detail).toContain("Parameters unavailable");
+  });
+
   it("puts them in named sections", () => {
     expect(lspCompletion({ label: "x" }).section).toMatchObject({ name: "In scope", rank: 0 });
     expect(

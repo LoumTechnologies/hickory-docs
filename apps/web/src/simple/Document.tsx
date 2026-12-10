@@ -2527,7 +2527,7 @@ function RustCaretLanguage({ buffer, pane }: { buffer: Buffer; pane: RustPane })
       {choices.map((item, offset) => <div role="option" id={`${listID}-${offset}`} key={offset}
         ref={offset === index ? selectedRow : undefined} aria-selected={offset === index}
         onPointerDown={event => event.preventDefault()} onClick={() => accept(offset, true)}>
-        <span>{item.label}</span><small>{completionPresentation(item).detail}</small>
+        <span className={"hick-completion-" + (LSP_KINDS[item.kind ?? 1] ?? "text")}><b aria-label={LSP_KINDS[item.kind ?? 1] ?? "symbol"}>{completionKindMark(item.kind)} </b>{completionPresentation(item).displayLabel}</span><small>{completionPresentation(item).detail}</small>
       </div>)}
     </div>
     {info && <div className="simple-rust-completion-info">{info}</div>}
@@ -3928,7 +3928,7 @@ import { activeParameter, inlayText, lspFeatures, semanticLegend, signatureLabel
 import { decodeSemanticTokens, tokenRange, type SemanticToken } from "../lsp/semanticTokens";
 import type { InlayHint } from "../lsp/client";
 import type { LspRange } from "../lsp/positions";
-import { completionPresentation, completionResolutionCapability, completions, providerCompletionMatches, providerCompletionTrigger, resolveCompletionDocumentation, sourceIdentifierPrefix } from "../lsp/completion";
+import { LSP_KINDS, completionKindMark, completionPresentation, completionResolutionCapability, completions, providerCompletionMatches, providerCompletionTrigger, resolveCompletionDocumentation, sourceIdentifierPrefix } from "../lsp/completion";
 import type { CompletionItem } from "../lsp/client";
 import { desktopLinkedContext, planCompletion, planDesktopCompletion, planDesktopLinkedCompletion } from "./CompletionPlan";
 import { completionExpansion } from "./SnippetExpansion";
@@ -5297,7 +5297,7 @@ function attachDesktopCaretLanguage(
       await provider.request("completionItem/resolve", { ...item, textDocument: { uri } }) as CompletionItem;
     const row = (item: CompletionItem, label = item.label) => {
       const { detail, info } = completionPresentation(item);
-      return { label: label.slice(0, 512), detail: detail.slice(0, 512), info: info.slice(0, 4096) };
+      return { label: (completionKindMark(item.kind) + " " + (label === item.label ? completionPresentation(item).displayLabel : label)).slice(0, 512), detail: detail.slice(0, 512), info: info.slice(0, 4096), kind: item.kind };
     };
 
     function prepareCommitCharacters(index: number, item: CompletionItem, from: number) {

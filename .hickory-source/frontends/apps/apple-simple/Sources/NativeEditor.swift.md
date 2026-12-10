@@ -1320,6 +1320,16 @@ enum MarkdownProseFont: String, CaseIterable {
     }
 }
 
+private func completionColor(_ role: String) -> Color {
+    switch role {
+    case "method": return .purple
+    case "property": return .blue
+    case "type": return .teal
+    case "keyword": return .orange
+    default: return .primary
+    }
+}
+
 struct IDEEditorTheme: Equatable {
     enum Role: Int, CaseIterable {
         case background, foreground, gutter, selection, keyword, string, number, comment, function, type, property
@@ -7100,8 +7110,8 @@ private struct MobileCaretLanguage: View {
                                         offers = []
                                         Task { _ = await buffer.language?.accept(item, insertAtCaret: true) }
                                     } label: {
-                                        Text(item.label).font(.system(.callout, design: .monospaced))
-                                            .foregroundStyle(.primary).lineLimit(1)
+                                        Text(item.displayLabel + " " + item.displayDetail).font(.system(.callout, design: .monospaced))
+                                            .foregroundStyle(completionColor(item.kindRole)).lineLimit(2)
                                             .padding(.horizontal, 6)
                                             .frame(maxWidth: .infinity, alignment: .leading)
                                             .frame(height: 34).contentShape(Rectangle())
@@ -7657,7 +7667,7 @@ struct LanguageEditor: View {
                                 VStack(alignment: .leading, spacing: 4) {
                                     ForEach(language.suggestions) { item in
                                         Button { Task {await language.accept(item)} } label: {
-                                            VStack(alignment: .leading) { Text(item.label).font(.system(.body, design: .monospaced)); Text(item.detail).font(.caption).foregroundStyle(.secondary) }
+                                            VStack(alignment: .leading) { Text(item.displayLabel).font(.system(.body, design: .monospaced)).foregroundStyle(completionColor(item.kindRole)); Text(item.displayDetail).font(.caption).foregroundStyle(.secondary) }
                                         }.disabled(reason: !exactUTF8(item.source,buffer.text) ? "Request a new completion from the current source." : item.selection != buffer.selection ? "Request a new completion from the current selection." : buffer.readOnly ? "This source is read-only." : nil)
                                     }
                                 }.frame(maxWidth: .infinity, alignment: .leading)
@@ -8753,7 +8763,7 @@ reads the held provider item and leaves the independently guarded acceptance
 path intact.
 
 Symbol documentation uses the caret popup's native anchor and viewport.
-Mouse movement waits over a source glyph before querying its position.
+Completion rows show symbol roles and the provider’s signature as presentation only. The original label and retained identity remain the acceptance input. Mouse movement waits over a source glyph before querying its position.
 Keyboard invocation uses the existing caret. A moved pointer, selection,
 source or provider retires the pending reading without changing the editor.
 
@@ -9207,10 +9217,10 @@ source or provider retires the pending reading without changing the editor.
                 ForEach(rows, id: \.offset) { row in
                     Button { choose(row.offset) } label: {
                         HStack(spacing: 8) {
-                            Text(row.element.label).font(.system(.body, design: .monospaced))
+                            Text(row.element.displayLabel).font(.system(.body, design: .monospaced)).foregroundStyle(completionColor(row.element.kindRole))
                             Spacer(minLength: 4)
                             if row.element.detail != "Language server" {
-                                Text(row.element.detail).font(.caption).foregroundStyle(.secondary)
+                                Text(row.element.displayDetail).font(.caption).foregroundStyle(.secondary).help(row.element.displayDetail)
                             }
                         }
                         .lineLimit(1).padding(.horizontal, 7).frame(height: 24)

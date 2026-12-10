@@ -88,7 +88,7 @@ export function sourceCompletion(item:CompletionItem,context:CompletionContext,a
  const {source,selection,document,intent}=snapshot,original=structuredClone(item);
  const label=typeof item.filterText==='string'?item.filterText:item.label;
  const choice: Completion = {
-  ...lspCompletion(item), label, ...(label !== item.label ? { displayLabel: item.label } : {}),
+  ...lspCompletion(item), label,
   apply(view, completion, from, to) {
    closeCompletion(view);
    try {

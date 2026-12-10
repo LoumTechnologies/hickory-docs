@@ -2114,7 +2114,19 @@ internal fun nativeCompletionDocumentation(item: JSONObject): String? {
         ?.takeUnless(String::isBlank)
 }
 
-data class NativeLanguageCompletion(val label: String, val detail: String, val edit: NativeSourceEdit, val source: String, val selection: androidx.compose.ui.text.TextRange,val original:JSONObject?=null,val sourceRevision:Long?=null,val group:NativeCompletionGroupCapture?=null)
+data class NativeLanguageCompletion(val label: String, val detail: String, val edit: NativeSourceEdit, val source: String, val selection: androidx.compose.ui.text.TextRange,val original:JSONObject?=null,val sourceRevision:Long?=null,val group:NativeCompletionGroupCapture?=null) {
+    val kind get() = original?.optInt("kind",1) ?: 1
+    val kindMark get() = mapOf(2 to "ƒ",3 to "ƒ",4 to "+",5 to "◇",6 to "𝑥",7 to "C",8 to "I",9 to "▦",10 to "▪",13 to "E",14 to "K",15 to "↹",21 to "π")[kind] ?: "·"
+    val kindRole get() = when(kind) {
+        2,3,4 -> "method"
+        5,6,10,21 -> "property"
+        7,8,13,22,25 -> "type"
+        14 -> "keyword"
+        else -> "text"
+    }
+    val displayLabel get() = "$kindMark $label" + if(kind in 2..4) original?.optJSONObject("labelDetails")?.optString("detail").orEmpty() else ""
+    val displayDetail get() = if(kind in 2..4 && !displayLabel.contains("(") && !detail.contains("(")) "$detail · Parameters unavailable" else detail
+}
 data class NativeCompletionGroupCapture(val ranges:List<NativeSourceEdit>,val revision:Long,val file:FileNode,val epoch:Int,val snippetIntent:Int)
 
 private fun nativeCompletionPrefix(source:String,at:Int):Int {

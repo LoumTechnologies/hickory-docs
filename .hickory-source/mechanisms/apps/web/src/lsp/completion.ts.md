@@ -214,9 +214,9 @@ LSP's completion-kind numbers, as names, for the popup's `type` slot.
 
 <storycode:copy id="f-4123a128ce4a-LSP_KINDS">
 /** LSP's completion-kind numbers, as names, for the popup's `type` slot. */
-const LSP_KINDS: Record<number, string> = {
+export const LSP_KINDS: Record<number, string> = {
   1: "text", 2: "method", 3: "function", 4: "constructor", 5: "property",
-  6: "variable", 7: "class", 8: "interface", 9: "module", 10: "property",
+  6: "variable", 7: "class", 8: "interface", 9: "module", 10: "field",
   11: "unit", 12: "value", 13: "enum", 14: "keyword", 15: "snippet",
   16: "text", 17: "text", 18: "text", 19: "text", 20: "enum", 21: "constant",
   22: "class", 23: "interface", 24: "operator", 25: "type",
@@ -296,14 +296,15 @@ available immediately. For an offer marked resolvable by the routed provider,
 the selected option's info callback requests the missing text. CodeMirror
 places the reply only while the completion state that requested it is still
 current. Read only documentation from that reply and leave the retained
-offer and its acceptance handler intact.
+offer and its acceptance handler intact. Show parameter-bearing label details and provider signature details in the row, not just in the documentation popup. Keep the filter/insert name separate from that display text so signatures never become source edits. Missing parameter metadata is explicit, not a fabricated zero-argument signature.
 
 <storycode:copy id="f-4123a128ce4a-lspCompletion">
 /** Turn one LSP item into a CodeMirror completion. */
 export function lspCompletion(item: CompletionItem): Completion {
-  const { detail, info } = completionPresentation(item);
+  const { detail, info, displayLabel } = completionPresentation(item);
   return {
-    label: item.label,
+    label: typeof item.filterText === "string" ? item.filterText : item.label,
+    ...(displayLabel !== item.label || item.filterText !== undefined ? {displayLabel} : {}),
     apply: item.insertText ?? item.label,
     detail,
     info: info ? () => completionInfoElement(info) : undefined,
@@ -346,11 +347,21 @@ export async function resolveCompletionDocumentation(
   return reply?.label === item.label ? completionDocumentation(reply) : undefined;
 }
 
+export function completionKindMark(kind?: number): string {
+  return ({2:"ƒ",3:"ƒ",4:"+",5:"◇",6:"𝑥",7:"C",8:"I",9:"▦",10:"▪",13:"E",14:"K",15:"↹",21:"π"} as Record<number,string>)[kind ?? 1] ?? "·";
+}
+
 export function completionPresentation(item: CompletionItem, documentation = completionDocumentation(item)) {
   const details = item.labelDetails as { detail?: unknown; description?: unknown } | undefined;
   const info = [item.detail, details?.detail, details?.description, documentation]
     .filter((value): value is string => typeof value === "string" && !!value).join("\n\n");
-  return { detail: [details?.detail, details?.description, item.detail].filter(value => typeof value === "string").join(" "), info };
+  const callable = item.kind === 2 || item.kind === 3 || item.kind === 4;
+  const suffix = typeof details?.detail === "string" ? details.detail : "";
+  const displayLabel = callable && suffix && !item.label.endsWith(suffix) ? item.label + suffix : item.label;
+  const detail = [suffix, item.detail, details?.description]
+    .filter(value => typeof value === "string" && value).join(" ");
+  return { displayLabel, detail: callable && !displayLabel.includes("(") && !detail.includes("(")
+    ? [detail, "Parameters unavailable"].filter(Boolean).join(" · ") : detail, info };
 }
 
 </storycode:copy>
@@ -401,7 +412,9 @@ export function completionSource(options: CompletionOptions): CompletionSource {
     const position = provider?.positionAt(context.pos, context.state);
     const read = () => {
       if (!provider || !position) return Promise.resolve([]);
-      const request = () => provider.client.completion(provider.uri, position, triggerContext, provider.transformPrograms);
+      const request = () => provider.transformPrograms
+        ? provider.client.completion(provider.uri, position, triggerContext, provider.transformPrograms)
+        : provider.client.completion(provider.uri, position, triggerContext);
       return (provider.read ? provider.read(context, request) : request()).catch(() => []);
     };
     const [lspItems, projectItems] = await Promise.all([
@@ -511,6 +524,7 @@ export function completions(options: CompletionOptions): Extension {
     interactionDelay: 0,
     closeOnBlur: options.closeOnBlur ?? true,
     icons: true,
+    optionClass: completion => "hick-completion-" + (completion.type ?? "text"),
     addToOptions: [
       {
         render: (completion) => {
@@ -599,6 +613,17 @@ describe("telling the two sources apart", () => {
     const lsp = lspCompletion({ label: "x" });
     const project = projectCompletion({ text: "y", detail: "a.py:1", score: 9, semantic: false });
     expect((lsp.boost ?? 0) > (project.boost ?? 0)).toBe(true);
+  });
+
+  it("keeps callable parameter names visible without inserting the signature", () => {
+    const method = lspCompletion({ label: "AddSingleton", kind: 2, labelDetails: { detail: "(Type serviceType)" } });
+    const overload = lspCompletion({ label: "AddSingleton", kind: 2, labelDetails: { detail: "(TService instance)" } });
+    expect(method.displayLabel).toBe("AddSingleton(Type serviceType)");
+    expect(method.apply).toBe("AddSingleton");
+    expect(method.detail).not.toBe(overload.detail);
+    expect(method.type).toBe("method");
+    expect(lspCompletion({label:"Count",kind:5}).type).toBe("property");
+    expect(lspCompletion({label:"Unknown",kind:2}).detail).toContain("Parameters unavailable");
   });
 
   it("puts them in named sections", () => {

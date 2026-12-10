@@ -1620,6 +1620,11 @@ describe("simple semantic navigation", () => {
       1, 4, 5, 2, 1,
     ], legend)).toEqual([[5, 10, 5], [18, 23, 5]]);
   });
+  it("preserves method and property roles even for library members", () => {
+    const legend = { tokenTypes: ["method", "property", "field"], tokenModifiers: ["defaultLibrary"] };
+    expect(sourceSemanticColors("Call Count field", [0,0,4,0,1, 0,5,5,1,1, 0,6,5,2,0], legend))
+      .toEqual([[0,4,4],[5,10,6],[11,16,6]]);
+  });
   it("queries the real bridge protocol and refuses obsolete locations without replacing the editor", async () => {
     // Contract: .hickory-source/frontends/contract.md
     let answer: (() => void) | undefined;

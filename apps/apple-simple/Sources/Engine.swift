@@ -774,6 +774,30 @@ struct NativeCompletion: Identifiable {
     var sourceIdentity:UUID?=nil
     var selectionIdentity:UUID?=nil
 
+    var kind: Int { original?["kind"] as? Int ?? 1 }
+    var kindMark: String {
+        [2:"ƒ",3:"ƒ",4:"+",5:"◇",6:"𝑥",7:"C",8:"I",9:"▦",10:"▪",13:"E",14:"K",15:"↹",21:"π"][kind] ?? "·"
+    }
+    var kindRole: String {
+        switch kind {
+        case 2,3,4: return "method"
+        case 5,6,10,21: return "property"
+        case 7,8,13,22,25: return "type"
+        case 14: return "keyword"
+        default: return "text"
+        }
+    }
+    var displayLabel: String {
+        let suffix = (original?["labelDetails"] as? [String:Any])?["detail"] as? String ?? ""
+        return kindMark + " " + label + ([2,3,4].contains(kind) && !label.hasSuffix(suffix) ? suffix : "")
+    }
+    var displayDetail: String {
+        if [2,3,4].contains(kind) && !displayLabel.contains("(") && !detail.contains("(") {
+            return detail + " · Parameters unavailable"
+        }
+        return detail
+    }
+
     var documentation: String? { Self.documentation(in: original) }
 
     static func documentation(in item: [String: Any]?) -> String? {

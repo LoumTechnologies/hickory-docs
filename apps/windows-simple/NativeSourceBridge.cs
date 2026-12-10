@@ -378,7 +378,7 @@ internal sealed class NativeSourceBridge
         return true;
     }
 
-    private sealed record CaretRow(string Label, string Detail, string Info);
+    private sealed record CaretRow(string Label, string Detail, string Info, int? Kind = null);
     private sealed record CaretHint(string Label, int[]? Active);
     private sealed record CaretReading(CaretRow[]? Rows, CaretHint? Hint, CaretCommits? Commits = null,
         HickoryEditor.Occurrence[]? Occurrences = null, bool Navigation = false, long[][]? Delimiters = null);
@@ -407,6 +407,24 @@ internal sealed class NativeSourceBridge
             BackColor = SystemColors.Window;
             ForeColor = SystemColors.WindowText;
             offers = new PassiveList(choose) { AccessibleName = "Completions", IntegralHeight = false, TabStop = false };
+            offers.DrawMode = DrawMode.OwnerDrawFixed;
+            offers.HorizontalScrollbar = true;
+            offers.DrawItem += (_, e) =>
+            {
+                if (e.Index < 0 || e.Index >= rows.Length) return;
+                e.DrawBackground();
+                var row = rows[e.Index];
+                var color = (e.State & DrawItemState.Selected) != 0 ? SystemColors.HighlightText : row.Kind switch
+                {
+                    2 or 3 or 4 => Color.Purple,
+                    5 or 6 or 10 or 21 => Color.RoyalBlue,
+                    7 or 8 or 13 or 22 or 25 => Color.Teal,
+                    _ => SystemColors.WindowText
+                };
+                TextRenderer.DrawText(e.Graphics, offers.Items[e.Index]?.ToString() ?? "", e.Font ?? offers.Font,
+                    e.Bounds, color, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+                e.DrawFocusRectangle();
+            };
             Controls.AddRange([signature, offers, documentation]);
             editor.Controls.Add(this);
             offers.SelectedIndexChanged += (_, _) => UpdateDocumentation();

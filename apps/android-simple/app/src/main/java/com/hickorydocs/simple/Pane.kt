@@ -1105,8 +1105,8 @@ internal fun isNativeCompletionPrefix(typed: String): Boolean =
                     itemsIndexed(activeOffers) { index, item ->
                         DropdownMenuItem(
                             text = { Column {
-                                Text(item.label, fontFamily = FontFamily.Monospace, maxLines = 1)
-                                if (item.detail.isNotBlank()) Text(item.detail, fontSize = 11.sp, maxLines = 1)
+                                Text(item.displayLabel, fontFamily = FontFamily.Monospace, color = LocalIDEEditorPalette.current.token(item.kindRole))
+                                if (item.displayDetail.isNotBlank()) Text(item.displayDetail, fontSize = 11.sp)
                             } },
                             modifier = if (index == row) Modifier.background(MaterialTheme.colorScheme.secondaryContainer) else Modifier,
                             onClick = { chooseCompletion(item) },
@@ -2340,7 +2340,7 @@ private data class AndroidSymbolDocumentationRequest(
                     }
                     service?.suggestions?.forEach { item ->
                         WithDisabledReason(if (!(service.canAcceptCompletion(item))) "Request a new completion from the current source and selection." else null) { available -> TextButton(enabled = available, onClick = { scope.launch {if (service.accept(item)) menu = false} }) {
-                            Column { Text(item.label, fontFamily = FontFamily.Monospace); Text(item.detail, fontSize = 11.sp) }
+                            Column { Text(item.displayLabel, fontFamily = FontFamily.Monospace, color = LocalIDEEditorPalette.current.token(item.kindRole)); Text(item.displayDetail, fontSize = 11.sp) }
                         } }
                     }
                     TextButton(onClick = { scope.launch { service?.inspect() }; scope.launch { service?.complete() } }) { Text("Refresh language tools") }
